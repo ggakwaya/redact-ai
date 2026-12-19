@@ -1,0 +1,24 @@
+[Unit]
+Description=Redact-AI Local PDF Sanitizer Web UI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=redact
+Group=redact
+WorkingDirectory=/opt/redact-ai
+EnvironmentFile=-/etc/redact-ai/redact-ai.env
+ExecStart=/opt/redact-ai/.venv/bin/redact-ai serve --host 0.0.0.0 --port 8420
+Restart=on-failure
+RestartSec=3
+
+# Hardening (unprivileged LXC safe)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/redact-ai
+
+[Install]
+WantedBy=multi-user.target

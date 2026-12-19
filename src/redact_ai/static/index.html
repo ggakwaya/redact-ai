@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Redact-AI — True Local PDF Sanitizer</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+        <polyline points="14 2 14 8 20 8"/>
+        <rect x="7" y="13" width="10" height="3.5" fill="currentColor" rx="0.6"/>
+      </svg>
+      <h1>Redact-AI</h1>
+      <span class="badge badge-privacy">100% RAM-Only · True Stream Removal</span>
+    </div>
+
+    <div class="topbar-actions">
+      <div id="ai-status-pill" class="ai-pill" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="ai-status-text">Checking Homelab AI…</span>
+      </div>
+      <button type="button" id="btn-help" class="btn btn-ghost">How it sanitizes</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Upload + Detection Controls -->
+    <aside class="panel panel-controls" aria-label="Detection controls">
+      <section class="card">
+        <h2>1. Document</h2>
+        <label for="pdf-file-input" id="dropzone" class="dropzone">
+          <input type="file" id="pdf-file-input" accept="application/pdf,.pdf" class="file-input">
+          <span class="dropzone-title" id="doc-label">Drop PDF here or click to open</span>
+          <span class="dropzone-sub" id="doc-meta">Digital or scanned tax slips (stays in local RAM)</span>
+        </label>
+      </section>
+
+      <form id="detect-form" class="controls-stack">
+        <section class="card">
+          <h2>2. Exact Strings &amp; Regex</h2>
+          <div class="field">
+            <label for="exact-terms">Exact text to redact (one per line)</label>
+            <textarea id="exact-terms" rows="3" placeholder="e.g. 123-456-789&#10;Jean Tremblay"></textarea>
+          </div>
+
+          <details class="inline-disclosure">
+            <summary>Advanced: Custom Regex &amp; Options</summary>
+            <div class="disclosure-body">
+              <div class="field">
+                <label for="regex-patterns">Custom regex (one per line)</label>
+                <textarea id="regex-patterns" rows="2" placeholder="e.g. \b\d{3}-\d{2}-\d{4}\b"></textarea>
+              </div>
+              <label class="check-row" for="opt-case-sensitive">
+                <input type="checkbox" id="opt-case-sensitive" class="visually-hidden">
+                <span>Case-sensitive matching</span>
+              </label>
+              <label class="check-row" for="opt-enable-ocr">
+                <input type="checkbox" id="opt-enable-ocr" class="visually-hidden" checked>
+                <span>Enable RapidOCR for scanned pages</span>
+              </label>
+            </div>
+          </details>
+        </section>
+
+        <section class="card">
+          <h2>3. Tax &amp; PII Presets</h2>
+          <div id="presets-list" class="presets-grid" role="group" aria-label="PII regex presets">
+            <!-- Populated dynamically from /api/config -->
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>4. Stateless Homelab AI (Optional)</h2>
+          <p class="hint">
+            Queries <code>llama-server</code> directly with strict JSON schema. Never writes to <code>MEMORY_API</code>.
+          </p>
+          <div class="field">
+            <label for="ai-instruction">Natural-language redaction rule</label>
+            <textarea id="ai-instruction" rows="2" placeholder="e.g. Redact all SSNs/NAS, employer names, and bank account numbers"></textarea>
+          </div>
+        </section>
+
+        <button type="submit" id="btn-detect" class="btn btn-primary btn-block" disabled>
+          Scan &amp; Highlight Matches
+        </button>
+      </form>
+    </aside>
+
+    <!-- Center: Interactive PDF Canvas + Box Drawing -->
+    <section class="viewer-area" aria-label="PDF page preview and manual box editor">
+      <div class="viewer-toolbar">
+        <div class="page-nav">
+          <button type="button" id="btn-prev-page" class="btn btn-sm" disabled aria-label="Previous page">◀ Prev</button>
+          <span id="page-indicator" class="page-indicator">No PDF loaded</span>
+          <button type="button" id="btn-next-page" class="btn btn-sm" disabled aria-label="Next page">Next ▶</button>
+        </div>
+
+        <div class="draw-hint">
+          <span class="kbd-tip">Tip: Drag anywhere on the page to draw a manual redaction box · Click a box to toggle</span>
+        </div>
+
+        <div class="zoom-nav">
+          <label for="zoom-range" class="zoom-label">Zoom</label>
+          <input type="range" id="zoom-range" min="60" max="180" value="100" step="10">
+          <span id="zoom-val">100%</span>
+        </div>
+      </div>
+
+      <div id="status-banner" class="status-banner" hidden aria-live="polite"></div>
+
+      <div id="canvas-scroller" class="canvas-scroller">
+        <div id="empty-state" class="empty-state">
+          <h2>Upload a PDF to begin</h2>
+          <p>Supports native digital PDFs and scanned tax documents (via local RapidOCR). You can inspect, toggle, or draw boxes before burning permanent redactions.</p>
+        </div>
+
+        <div id="page-stage" class="page-stage" hidden>
+          <img id="page-img" alt="Current PDF page preview" draggable="false">
+          <svg id="overlay-svg" class="overlay-svg" aria-label="Redaction bounding boxes"></svg>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Sidebar: Detected Redactions List + Export -->
+    <aside class="panel panel-matches" aria-label="Redaction boxes list and export">
+      <section class="card matches-header-card">
+        <div class="matches-header">
+          <h2>Redactions (<span id="active-count">0</span>)</h2>
+          <div class="matches-bulk">
+            <button type="button" id="btn-all-on" class="btn btn-xs btn-ghost">All</button>
+            <button type="button" id="btn-all-off" class="btn btn-xs btn-ghost">None</button>
+            <button type="button" id="btn-clear-boxes" class="btn btn-xs btn-ghost">Clear</button>
+          </div>
+        </div>
+
+        <search class="filter-box">
+          <label for="box-filter" class="sr-only">Filter matches</label>
+          <input type="search" id="box-filter" placeholder="Filter matches by text or page…">
+        </search>
+      </section>
+
+      <ul id="boxes-list" class="boxes-list" aria-label="Detected and manual redaction regions">
+      </ul>
+
+      <section class="card export-card">
+        <label class="check-row" for="opt-scrub-meta">
+          <input type="checkbox" id="opt-scrub-meta" class="visually-hidden" checked>
+          <span>Scrub PDF metadata, XMP &amp; thumbnails</span>
+        </label>
+
+        <button type="button" id="btn-apply-download" class="btn btn-danger btn-block" disabled>
+          Apply True Redaction &amp; Download PDF
+        </button>
+        <button type="button" id="btn-purge-ram" class="btn btn-ghost btn-block btn-sm" disabled>
+          Purge Document from RAM
+        </button>
+      </section>
+    </aside>
+  </main>
+
+  <dialog id="help-dialog" closedby="any">
+    <article class="dialog-content">
+      <header class="dialog-header">
+        <h2>How Redact-AI Sanitizes PDFs</h2>
+      </header>
+      <div class="dialog-body">
+        <ul>
+          <li><strong>Glyph stream deletion:</strong> Uses PyMuPDF <code>apply_redactions(PDF_REDACT_TEXT_REMOVE)</code> to physically strip underlying characters from the PDF content stream—copy/paste and <code>pdftotext</code> cannot recover them.</li>
+          <li><strong>Scanned image burn-in:</strong> Overwrites the intersecting pixel regions inside embedded page scans (<code>PDF_REDACT_IMAGE_PIXELS</code>).</li>
+          <li><strong>Metadata &amp; history scrub:</strong> Clears document info, XMP XML, form fields, embedded thumbnails, and compacts xref objects with <code>garbage=4</code>.</li>
+          <li><strong>Stateless AI privacy:</strong> When using your Homelab <code>llama-server</code> (CT 106 <code>:11501</code>), requests go directly to <code>/v1/chat/completions</code> without touching <code>MEMORY_API</code> or shell history files.</li>
+        </ul>
+      </div>
+      <form method="dialog" class="dialog-footer">
+        <button value="close" class="btn btn-primary">Close</button>
+      </form>
+    </article>
+  </dialog>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
