@@ -85,8 +85,11 @@ def extract_sensitive_terms_with_ai(
     instruction: str,
     config: HomelabAIConfig | None = None,
     timeout: float = 90.0,
-) -> list[tuple[str, str]]:
-    """Extract verbatim substrings matching `instruction` across pages via llama-server."""
+) -> tuple[list[tuple[str, str]], bool]:
+    """Extract verbatim substrings matching `instruction` across pages via llama-server.
+
+    Returns (matches, truncated), where truncated means later document text was not sent.
+    """
     cfg = config or load_homelab_ai_config()
     opener = _build_direct_opener()
 
@@ -96,11 +99,12 @@ def extract_sensitive_terms_with_ai(
         if txt and txt.strip()
     )
     if not joined_pages.strip():
-        return []
+        return [], False
 
     # Keep well inside CT 106's 131k ctx while ensuring fast <5s prefill
     max_chars = 60_000
-    if len(joined_pages) > max_chars:
+    truncated = len(joined_pages) > max_chars
+    if truncated:
         joined_pages = joined_pages[:max_chars]
 
     system_prompt = (
@@ -157,7 +161,7 @@ def extract_sensitive_terms_with_ai(
         raw.get("choices", [{}])[0].get("message", {}).get("content", "") or ""
     ).strip()
     if not content:
-        return []
+        return [], truncated
 
     parsed = json.loads(content)
     seen: set[tuple[str, str]] = set()
@@ -168,4 +172,4 @@ def extract_sensitive_terms_with_ai(
         if len(val) >= 2 and (cat, val) not in seen:
             seen.add((cat, val))
             out.append((cat, val))
-    return out
+    return out, truncated

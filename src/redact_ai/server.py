@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import pymupdf
-from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from .ai_detector import check_ai_status
@@ -30,6 +33,8 @@ from .redactor import (
 STATIC_DIR = Path(__file__).parent / "static"
 SESSION_TTL_SECONDS = 3600  # In-memory only, auto-purged after 1h (zero disk leak of sensitive PDFs)
 MAX_SESSIONS = 25
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # matches the reverse proxy's client_max_body_size
+PURGE_INTERVAL_SECONDS = 60
 
 
 @dataclass
@@ -40,7 +45,6 @@ class DocumentSession:
     page_count: int
     pages: list[dict[str, Any]]
     created_at: float = field(default_factory=time.time)
-    boxes: list[RedactionBox] = field(default_factory=list)
 
 
 _SESSIONS_LOCK = threading.Lock()
@@ -74,8 +78,6 @@ class DetectRequest(BaseModel):
     ai_instruction: str | None = None
     case_sensitive: bool = False
     enable_ocr: bool = True
-    append_existing: bool = True
-    llama_host: str | None = None
 
 
 class BoxPayload(BaseModel):
@@ -107,10 +109,26 @@ def _hex_to_rgb_float(hex_color: str) -> tuple[float, float, float]:
         return (0.0, 0.0, 0.0)
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    async def purge_loop() -> None:
+        while True:
+            await asyncio.sleep(PURGE_INTERVAL_SECONDS)
+            with _SESSIONS_LOCK:
+                _purge_expired_sessions()
+
+    task = asyncio.create_task(purge_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
 app = FastAPI(
     title="Redact-AI",
     description="Local & Homelab True PDF Redactor (in-memory, zero persistence)",
     version="0.1.0",
+    lifespan=_lifespan,
 )
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -139,12 +157,7 @@ def get_config() -> dict[str, Any]:
     }
 
 
-@app.post("/api/upload")
-async def upload_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
-    raw = await file.read()
-    if not raw or len(raw) < 10:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
+def _summarize_pdf(raw: bytes) -> list[dict[str, Any]]:
     try:
         doc = pymupdf.open(stream=raw, filetype="pdf")
     except Exception as exc:
@@ -169,14 +182,35 @@ async def upload_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
                     )
                 )
             )
-        page_count = len(doc)
+        return pages
     finally:
         doc.close()
 
+
+@app.post("/api/upload")
+async def upload_pdf(request: Request) -> dict[str, Any]:
+    # The PDF is sent as the raw request body (not multipart): multipart parsing spools
+    # uploads over 1 MiB to a temp file on disk, which would break the RAM-only guarantee.
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="PDF exceeds the 50 MiB upload limit.")
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="PDF exceeds the 50 MiB upload limit.")
+    raw = bytes(buf)
+    if len(raw) < 10:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    pages = await run_in_threadpool(_summarize_pdf, raw)
+    page_count = len(pages)
+
+    filename = Path(unquote(request.headers.get("x-filename", ""))).name or "document.pdf"
     doc_id = uuid.uuid4().hex[:16]
     sess = DocumentSession(
         doc_id=doc_id,
-        filename=file.filename or "document.pdf",
+        filename=filename,
         pdf_bytes=raw,
         page_count=page_count,
         pages=pages,
@@ -214,7 +248,9 @@ def get_page_image(
 @app.post("/api/doc/{doc_id}/detect")
 def run_detection(doc_id: str, req: DetectRequest) -> dict[str, Any]:
     sess = _get_session(doc_id)
-    ai_cfg = load_homelab_ai_config(host_override=req.llama_host) if req.ai_instruction else None
+    # The AI host comes only from server-side config: a client-supplied host would receive
+    # the llama-server API key in the Authorization header.
+    ai_cfg = load_homelab_ai_config() if req.ai_instruction else None
 
     t0 = time.perf_counter()
     report = detect_redactions(
@@ -229,19 +265,12 @@ def run_detection(doc_id: str, req: DetectRequest) -> dict[str, Any]:
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-    if req.append_existing and sess.boxes:
-        manual_boxes = [b for b in sess.boxes if b.source == "manual"]
-        combined = manual_boxes + report.boxes
-    else:
-        combined = report.boxes
-
-    sess.boxes = combined
     sess.pages = [asdict(p) for p in report.pages]
 
     return {
         "elapsed_ms": elapsed_ms,
         "pages": sess.pages,
-        "boxes": [b.to_dict() for b in sess.boxes],
+        "boxes": [b.to_dict() for b in report.boxes],
         "warnings": report.warnings,
     }
 
@@ -273,6 +302,17 @@ def redact_and_download(doc_id: str, req: ApplyRequest) -> Response:
         verify=True,
     )
 
+    if not result.verified_clean:
+        # Do not hand out a PDF that still contains redacted text.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "Verification failed: redacted text is still present. No file was produced.",
+                "leaks": result.remaining_leaks,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     stem = Path(sess.filename).stem
     out_name = f"{stem}.redacted.pdf"
     encoded_name = quote(out_name)
@@ -285,6 +325,7 @@ def redact_and_download(doc_id: str, req: ApplyRequest) -> Response:
             "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
             "X-Redactions-Applied": str(result.applied_count),
             "X-Verified-Clean": "true" if result.verified_clean else "false",
+            "X-Unverified-Pages": ",".join(str(p + 1) for p in result.unverified_pages),
         },
     )
 

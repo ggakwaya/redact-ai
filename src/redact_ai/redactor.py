@@ -16,6 +16,8 @@ from .patterns import find_preset_matches
 
 @dataclass
 class RedactionBox:
+    """A redaction area in displayed-page coordinates (``page.rect`` space, rotation applied)."""
+
     id: str
     page: int  # 0-based page index
     x0: float
@@ -55,19 +57,31 @@ class RedactionResult:
     pages_touched: int
     verified_clean: bool
     remaining_leaks: list[str]
+    unverified_pages: list[int] = field(default_factory=list)  # 0-based; OCR/manual boxes can't be text-checked
 
 
-def _boxes_overlap_heavily(a: RedactionBox, b: RedactionBox, iou_thresh: float = 0.80) -> bool:
-    if a.page != b.page:
+def _box_contained_in(inner: RedactionBox, outer: RedactionBox, thresh: float = 0.80) -> bool:
+    """True if at least `thresh` of `inner`'s area lies inside `outer` (so `outer` already covers it)."""
+    if inner.page != outer.page:
         return False
-    ix0, iy0 = max(a.x0, b.x0), max(a.y0, b.y0)
-    ix1, iy1 = min(a.x1, b.x1), min(a.y1, b.y1)
+    ix0, iy0 = max(inner.x0, outer.x0), max(inner.y0, outer.y0)
+    ix1, iy1 = min(inner.x1, outer.x1), min(inner.y1, outer.y1)
     if ix1 <= ix0 or iy1 <= iy0:
         return False
     inter = (ix1 - ix0) * (iy1 - iy0)
-    area_a = max((a.x1 - a.x0) * (a.y1 - a.y0), 1e-6)
-    area_b = max((b.x1 - b.x0) * (b.y1 - b.y0), 1e-6)
-    return (inter / min(area_a, area_b)) >= iou_thresh
+    area_inner = max((inner.x1 - inner.x0) * (inner.y1 - inner.y0), 1e-6)
+    return (inter / area_inner) >= thresh
+
+
+def _image_coverage(page: pymupdf.Page) -> float:
+    """Fraction of the page area covered by embedded images (overlaps counted once per image)."""
+    page_area = max(page.rect.width * page.rect.height, 1e-6)
+    covered = 0.0
+    for info in page.get_image_info():
+        r = pymupdf.Rect(info["bbox"]) & page.rect
+        if not r.is_empty:
+            covered += r.width * r.height
+    return min(covered / page_area, 1.0)
 
 
 def extract_document_layers(
@@ -85,13 +99,13 @@ def extract_document_layers(
         rect = page.rect
         native_text = page.get_text("text") or ""
         has_native = len(native_text.strip()) > 0
-        has_images = len(page.get_images(full=True)) > 0
 
         used_ocr = False
         combined_text = native_text
 
-        # Run OCR if page has no selectable text, or has embedded images and sparse text
-        if enable_ocr and (not has_native or (has_images and len(native_text.strip()) < 40)):
+        # Run OCR if the page has no selectable text, or if images cover enough of it to hold
+        # scanned content (e.g. a typed header above a scanned slip).
+        if enable_ocr and (not has_native or _image_coverage(page) >= 0.2):
             pix = page.get_pixmap(dpi=ocr_dpi, alpha=False)
             scale_x = rect.width / max(pix.width, 1)
             scale_y = rect.height / max(pix.height, 1)
@@ -131,23 +145,29 @@ def _locate_term_on_page(
     if not term or not term.strip():
         return found
 
-    flags = 0
-    # PyMuPDF search_for is case-insensitive by default; verify case when case_sensitive=True
-    rects = page.search_for(term, flags=flags)
-    for r in rects:
-        if case_sensitive:
-            clip_txt = (page.get_text("text", clip=r) or "").strip()
-            if clip_txt and term not in clip_txt:
+    # PyMuPDF search_for is case-insensitive; it returns one rect per line for a match that
+    # wraps, and returns unrotated page coordinates (converted to displayed coordinates below).
+    for r in page.search_for(term):
+        # Record the text actually on the page (not the typed term) so verification checks it.
+        clip_txt = " ".join((page.get_text("text", clip=r) or "").split())
+        idx = clip_txt.lower().find(term.lower())
+        if idx >= 0:
+            matched = clip_txt[idx : idx + len(term)]
+            if case_sensitive and matched != term:
                 continue
+        else:
+            # One line of a wrapped match: only a fragment of the term is in this rect.
+            matched = clip_txt or term
+        vr = r * page.rotation_matrix
         found.append(
             RedactionBox(
                 id=uuid.uuid4().hex[:10],
                 page=page_idx,
-                x0=round(max(0.0, r.x0 - pad), 2),
-                y0=round(max(0.0, r.y0 - pad), 2),
-                x1=round(min(page.rect.width, r.x1 + pad), 2),
-                y1=round(min(page.rect.height, r.y1 + pad), 2),
-                text=term,
+                x0=round(max(0.0, vr.x0 - pad), 2),
+                y0=round(max(0.0, vr.y0 - pad), 2),
+                x1=round(min(page.rect.width, vr.x1 + pad), 2),
+                y1=round(min(page.rect.height, vr.y1 + pad), 2),
+                text=matched,
                 category=category,
                 source=source,
             )
@@ -220,26 +240,34 @@ def detect_redactions(
 
         if ai_instruction and ai_instruction.strip():
             try:
-                ai_matches = extract_sensitive_terms_with_ai(
+                ai_matches, ai_truncated = extract_sensitive_terms_with_ai(
                     list(page_texts.items()),
                     instruction=ai_instruction.strip(),
                     config=ai_config,
                 )
+                if ai_truncated:
+                    warnings.append(
+                        "AI input was truncated (document text too long); later pages were not "
+                        "scanned by AI; use presets/exact text for them."
+                    )
                 for cat, val in ai_matches:
                     targets.append((val, f"AI: {cat}", "ai", False))
             except Exception as exc:
                 warnings.append(f"AI detection error: {exc}")
 
-        # Deduplicate target tuples while preserving discovery order
+        # Deduplicate target tuples while preserving discovery order. Whitespace is collapsed
+        # because page text joins wrapped lines with "\n", which search_for matches as a space.
         unique_targets: list[tuple[str, str, str, bool]] = []
         seen_terms: set[tuple[str, bool]] = set()
         for term, cat, src, cs in targets:
+            term = " ".join(term.split())
             key = (term if cs else term.lower(), cs)
             if key not in seen_terms:
                 seen_terms.add(key)
                 unique_targets.append((term, cat, src, cs))
 
         all_boxes: list[RedactionBox] = []
+        located: set[tuple[str, bool]] = set()
         for page_idx in range(len(doc)):
             page = doc[page_idx]
             ocr_lines = ocr_cache.get(page_idx)
@@ -253,9 +281,22 @@ def detect_redactions(
                     case_sensitive=cs,
                     ocr_lines=ocr_lines,
                 )
+                if candidates:
+                    located.add((term, cs))
                 for c in candidates:
-                    if not any(_boxes_overlap_heavily(c, existing) for existing in all_boxes):
-                        all_boxes.append(c)
+                    # Skip only if an existing box already covers c; drop existing boxes c covers,
+                    # so a short term found first never shadows a longer match.
+                    if any(_box_contained_in(c, existing) for existing in all_boxes):
+                        continue
+                    all_boxes = [b for b in all_boxes if not _box_contained_in(b, c)]
+                    all_boxes.append(c)
+
+        for term, cat, src, cs in unique_targets:
+            if (term, cs) not in located:
+                warnings.append(
+                    f"{cat}: '{term}' was found in the document text but could not be located "
+                    "on the page; redact it manually."
+                )
 
         all_boxes.sort(key=lambda b: (b.page, round(b.y0, 1), round(b.x0, 1)))
         return DetectionReport(pages=summaries, boxes=all_boxes, warnings=warnings)
@@ -274,6 +315,10 @@ def apply_true_redactions(
     active_boxes = [b for b in boxes if b.enabled]
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
+        # Turn form-field widgets into ordinary page content so redaction removes their values
+        # (apply_redactions does not touch widgets).
+        doc.bake(annots=False, widgets=True)
+
         by_page: dict[int, list[RedactionBox]] = {}
         for b in active_boxes:
             if 0 <= b.page < len(doc):
@@ -283,7 +328,8 @@ def apply_true_redactions(
         for page_idx, pboxes in by_page.items():
             page = doc[page_idx]
             for b in pboxes:
-                rect = pymupdf.Rect(b.x0, b.y0, b.x1, b.y1)
+                # Boxes are in displayed coordinates; redaction uses unrotated page coordinates.
+                rect = pymupdf.Rect(b.x0, b.y0, b.x1, b.y1) * page.derotation_matrix
                 if rect.is_empty or rect.is_infinite:
                     continue
                 page.add_redact_annot(rect, fill=fill_rgb)
@@ -291,7 +337,7 @@ def apply_true_redactions(
 
             page.apply_redactions(
                 images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
-                graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                 text=pymupdf.PDF_REDACT_TEXT_REMOVE,
             )
 
@@ -319,7 +365,7 @@ def apply_true_redactions(
 
     leaks: list[str] = []
     if verify and active_boxes:
-        leaks = verify_redacted_pdf(sanitized, active_boxes)
+        leaks = verify_redacted_pdf(sanitized, boxes)
 
     return RedactionResult(
         pdf_bytes=sanitized,
@@ -327,16 +373,32 @@ def apply_true_redactions(
         pages_touched=len(by_page),
         verified_clean=(len(leaks) == 0),
         remaining_leaks=leaks,
+        unverified_pages=sorted(
+            {b.page for b in active_boxes if b.source == "manual" or b.source.endswith("+ocr")}
+        ),
     )
 
 
 def verify_redacted_pdf(sanitized_bytes: bytes, redacted_boxes: list[RedactionBox]) -> list[str]:
-    """Re-open sanitized PDF and check that redacted strings no longer exist on their redacted pages."""
-    # Only verify terms that weren't selectively kept unredacted on the same page
+    """Re-open sanitized PDF and check that redacted strings no longer exist on their redacted pages.
+
+    Text-layer check only: manual and OCR (image) boxes cannot be verified this way.
+    """
+    # Terms the user deliberately kept (a disabled box) on a page are expected to remain there.
+    kept: set[tuple[int, str]] = {
+        (b.page, " ".join(b.text.split())) for b in redacted_boxes if not b.enabled and b.text
+    }
     terms_by_page: dict[int, set[str]] = {}
     for b in redacted_boxes:
-        if b.enabled and b.text and len(b.text.strip()) >= 4 and b.source != "manual":
-            terms_by_page.setdefault(b.page, set()).add(b.text.strip())
+        term = " ".join(b.text.split()) if b.text else ""
+        if (
+            b.enabled
+            and len(term) >= 4
+            and b.source != "manual"
+            and not b.source.endswith("+ocr")
+            and (b.page, term) not in kept
+        ):
+            terms_by_page.setdefault(b.page, set()).add(term)
 
     leaks: list[str] = []
     check_doc = pymupdf.open(stream=sanitized_bytes, filetype="pdf")
@@ -344,7 +406,7 @@ def verify_redacted_pdf(sanitized_bytes: bytes, redacted_boxes: list[RedactionBo
         for page_idx, terms in terms_by_page.items():
             if page_idx >= len(check_doc):
                 continue
-            remaining_text = check_doc[page_idx].get_text("text") or ""
+            remaining_text = " ".join((check_doc[page_idx].get_text("text") or "").split())
             for term in terms:
                 if term in remaining_text:
                     leaks.append(f"Page {page_idx + 1}: '{term}' still found in text stream")
