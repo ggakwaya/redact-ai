@@ -114,6 +114,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"Saved sanitized PDF -> {out_path} ({res.applied_count} boxes removed on "
         f"{res.pages_touched} page(s) in {redact_ms:.1f} ms)"
     )
+    if res.unverified_pages:
+        pages = ", ".join(str(p + 1) for p in res.unverified_pages)
+        print(f"Note: OCR/manual boxes on page(s) {pages} cannot be text-verified; check them visually.")
     if res.verified_clean:
         print("Verification: CLEAN (0 redacted text strings remain in output stream).")
     else:

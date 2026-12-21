@@ -107,11 +107,17 @@
   async function uploadPdfFile(file) {
     if (!file) return;
     showBanner(`Loading ${file.name} into local RAM…`);
-    const form = new FormData();
-    form.append("file", file);
 
     try {
-      const resp = await fetch("/api/upload", { method: "POST", body: form });
+      // Raw body (not multipart) so the server never spools the PDF to disk.
+      const resp = await fetch("/api/upload", {
+        method: "POST",
+        body: file,
+        headers: {
+          "Content-Type": "application/pdf",
+          "X-Filename": encodeURIComponent(file.name),
+        },
+      });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ detail: resp.statusText }));
         throw new Error(err.detail || "Upload failed");
@@ -380,7 +386,6 @@
           ai_instruction: aiInstruction,
           case_sensitive: els.optCaseSensitive.checked,
           enable_ocr: els.optEnableOcr.checked,
-          append_existing: true,
         }),
       });
       if (!resp.ok) {
@@ -388,7 +393,9 @@
         throw new Error(err.detail || "Detection failed");
       }
       const data = await resp.json();
-      state.boxes = data.boxes || [];
+      // Hand-drawn boxes live only in the browser: keep them across detection runs.
+      const manualBoxes = state.boxes.filter((b) => b.source === "manual");
+      state.boxes = manualBoxes.concat(data.boxes || []);
       state.pages = data.pages || state.pages;
 
       renderSvgOverlay();
@@ -427,11 +434,12 @@
       });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-        throw new Error(err.detail || "Redaction failed");
+        const leaks = Array.isArray(err.leaks) && err.leaks.length ? ` ${err.leaks.join(" | ")}` : "";
+        throw new Error((err.detail || "Redaction failed") + leaks);
       }
 
       const appliedCount = resp.headers.get("X-Redactions-Applied") || "0";
-      const verifiedClean = resp.headers.get("X-Verified-Clean") === "true";
+      const unverifiedPages = resp.headers.get("X-Unverified-Pages") || "";
       const blob = await resp.blob();
 
       const stem = state.filename.replace(/\.pdf$/i, "");
@@ -446,8 +454,8 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
 
       showBanner(
-        `Downloaded ${outName} (${appliedCount} region(s) permanently purged · Stream verification: ${
-          verifiedClean ? "CLEAN" : "CHECK MANUAL BOXES"
+        `Downloaded ${outName} (${appliedCount} region(s) permanently purged · Text stream verified CLEAN${
+          unverifiedPages ? ` · check scanned/manual boxes visually on page(s) ${unverifiedPages}` : ""
         }).`
       );
     } catch (err) {
